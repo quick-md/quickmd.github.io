@@ -256,6 +256,14 @@ ${n.toString()}`)},br=class{constructor(t){this.patterns=[],this.$state=t}if(t,n
 const { Y, Peer } = window
 
 const PREFIX = 'chordcharts-'    // namespaces our ids on the public PeerJS server
+
+// Some pairs of networks cannot connect directly and need a TURN relay.
+// Add one here, e.g. { urls: 'turn:HOST:PORT', username: 'NAME', credential: 'PASSWORD' }
+const RELAYS = []
+const NET = { config: { iceServers: [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+  ...RELAYS,
+] } }
 const $ = id => document.getElementById(id)
 for (const type of ['error', 'unhandledrejection'])
   window.addEventListener(type, e => alert('App error: ' + (e.message || e.reason?.message || e.reason)))
@@ -946,8 +954,11 @@ function host(code, name, password, slot) {
   const s = session = { host: true, code, name, password, conns: new Set(), ignored: new Set() }
   newDoc()
   setStatus('Starting session…')
-  s.peer = new Peer(PREFIX + code)
+  let claimed = false     // true once this id has been ours
+  const listen = () => {
+  s.peer = new Peer(PREFIX + code, NET)
   s.peer.on('open', () => {
+    claimed = true
     sessionStorage.setItem('hosting', JSON.stringify({ code, name, password }))
     history.replaceState(null, '', '#room=' + code)
     hostStatus()
@@ -975,17 +986,33 @@ function host(code, name, password, slot) {
     })
     conn.on('close', () => { s.conns.delete(conn); if (session === s) hostStatus() })
   })
-  s.peer.on('disconnected', () => setTimeout(() => { if (session === s && !s.peer.destroyed) s.peer.reconnect() }, 2000))
+  s.peer.on('disconnected', () => {
+    if (session !== s) return
+    setStatus('Room is offline. Reconnecting…')
+    setTimeout(() => s.revive(), 2000)
+  })
   s.peer.on('error', err => {
     if (session !== s) return
-    // just after a reload the server can still think the old page holds our id
-    if (err.type !== 'unavailable-id') return setStatus('Connection problem: ' + err.type)
+    const again = () => { s.peer.destroy(); setTimeout(() => { if (session === s) listen() }, 3000) }
+    if (err.type !== 'unavailable-id') {
+      setStatus('Room is offline: ' + err.type + '. Retrying…')
+      return setTimeout(() => s.revive(), 3000)
+    }
+    // after a reload or a dropped connection the server can still think the old one holds our id
+    if (claimed || slot === undefined) return again()
     s.peer.destroy()
-    if (slot === undefined) return setTimeout(() => { if (session === s) host(code, name, password) }, 3000)
     if (slot + 1 < SLOTS) return host(`room-${slot + 1}`, name, password, slot + 1)
     leave()
     alert('All rooms are in use.')
   })
+  }
+  s.revive = () => {
+    if (session !== s) return
+    if (s.peer.destroyed) listen()
+    else if (s.peer.disconnected) s.peer.reconnect()
+  }
+  listen()
+  keepAwake()
   present()
   refresh()
 }
@@ -1004,7 +1031,7 @@ function join(code, password) {
   const connect = () => {
     if (session !== s) return
     setStatus('Connecting to host…')
-    const peer = s.peer = new Peer()
+    const peer = s.peer = new Peer(undefined, NET)
     const stale = () => session !== s || s.peer !== peer || peer.destroyed
     timer = setTimeout(() => { if (!stale()) retry('Could not reach the host.') }, 15000)
     peer.on('open', () => {
@@ -1035,6 +1062,22 @@ function join(code, password) {
   connect()
   refresh()
 }
+
+// A sleeping phone drops the room, so ask the screen to stay on while hosting.
+let awake = null
+async function keepAwake() {
+  try {
+    if (session?.host && document.visibilityState === 'visible' && (!awake || awake.released))
+      awake = await navigator.wakeLock?.request('screen')
+  } catch {}
+}
+function wake() {
+  if (document.visibilityState !== 'visible' || !session?.host) return
+  session.revive()
+  keepAwake()
+}
+document.addEventListener('visibilitychange', wake)
+window.addEventListener('online', wake)
 
 /* ---------- lobby: the app has a few fixed room ids that can be asked "who's there?" ---------- */
 const SLOTS = 18
@@ -1072,7 +1115,8 @@ function findRooms() {
   stopListing()
   $('rooms').replaceChildren()
   $('lobbyNote').textContent = 'Looking for rooms…'
-  const peer = lister = new Peer()
+  const peer = lister = new Peer(undefined, NET)
+  const missing = new Set()
   let found = 0
   peer.on('open', () => {
     for (let slot = 0; slot < SLOTS; slot++) {
@@ -1091,11 +1135,17 @@ function findRooms() {
     }
   })
   peer.on('error', err => {
-    if (lister === peer && err.type !== 'peer-unavailable') $('lobbyNote').textContent = 'Connection problem: ' + err.type
+    if (lister !== peer) return
+    if (err.type === 'peer-unavailable') missing.add(err.message.split(' ').pop())
+    else $('lobbyNote').textContent = 'Connection problem: ' + err.type
   })
+  // The server reports each empty room. One it does not report has a host we failed to reach.
   setTimeout(() => {
-    if (lister === peer && !found) $('lobbyNote').textContent = 'No rooms found. Ask the host to create one, or use an invite link.'
-  }, 6000)
+    if (lister !== peer || found) return
+    $('lobbyNote').textContent = !peer.open ? 'Could not reach the connection server. Check your internet, then Refresh.'
+      : missing.size < SLOTS ? 'A room may be open, but this device cannot connect to it directly. Try putting both on the same Wi-Fi, or turn off mobile data or VPN.'
+      : 'No rooms are open. Check the host\'s screen, then Refresh.'
+  }, 12000)
 }
 
 // step: 'choose', 'hostStep', 'joinStep', or null to show the charts
@@ -1111,6 +1161,7 @@ function endSession() {
   const peer = session?.peer
   session = null
   peer?.destroy()
+  awake?.release().catch(() => {})
   for (const song of songs.values()) if (song.temp) songs.delete(song.id)
   setStatus('Not in a session')
   if (!songs.has(currentId)) open(firstSong())
