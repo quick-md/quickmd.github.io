@@ -7,8 +7,8 @@
 <title>Chord Charts</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Nunito:wght@400;700;800&family=Roboto+Condensed:wght@400;700&display=swap">
 <style>
-:root{--bg:#f4f5f7;--card:#fff;--fg:#171a21;--muted:#6b7280;--line:#e4e6eb;--accent:#4f46e5;--soft:#eeedfd;--chord:#4338ca;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--card:#171a21;--fg:#e9eaee;--muted:#969cab;--line:#272b36;--accent:#6d66f0;--soft:#23234a;--chord:#a5b4fc;color-scheme:dark}}
+:root{--bg:#f4f5f7;--card:#fff;--fg:#171a21;--muted:#6b7280;--line:#e4e6eb;--accent:#4f46e5;--soft:#eeedfd;--chord:#4338ca;--cue:#c81e1e;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--card:#171a21;--fg:#e9eaee;--muted:#969cab;--line:#272b36;--accent:#6d66f0;--soft:#23234a;--chord:#a5b4fc;--cue:#ff7b7b;color-scheme:dark}}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 body{height:100vh;height:100dvh;display:flex;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
@@ -27,6 +27,7 @@ aside h2{font-size:17px;padding:0 4px}
 #list{flex:1;overflow:auto;display:flex;flex-direction:column;gap:2px}
 #list .song{display:flex;align-items:center;gap:8px;border-radius:10px;padding:0 14px;cursor:pointer;flex:none;justify-content:space-between;min-height:44px;border-color:transparent;background:none;font-weight:450;width:100%}
 #list .song.on{background:var(--soft);font-weight:650}
+#list .songkey{flex:none;font-size:12px;font-weight:700;color:var(--chord);min-width:2.2em;text-align:right}
 #list .name{flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis}
 .tag{font-size:11px;color:var(--chord);border:1px solid currentColor;border-radius:99px;padding:0 7px}
 #selectBar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 4px}
@@ -70,6 +71,7 @@ details{position:relative}
 .block[data-tint="3"]{--tint:236 72 153}
 .block[data-tint="4"]{--tint:139 92 246}
 .block[data-tint="5"]{--tint:6 182 212}
+.cue{color:var(--cue);font-weight:800;white-space:pre-wrap;margin-bottom:.4em}
 .row{display:flex;flex-wrap:wrap;align-items:flex-end;margin-bottom:.6em}
 .unit{display:inline-flex;max-width:100%}
 .seg{display:flex;flex-direction:column}
@@ -133,7 +135,7 @@ select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--li
 .pages .block.cont{margin-top:.7em}
 .pages .block.short{break-inside:avoid}
 .sheet h2{break-after:avoid}
-.pages .row,.pages .bars,.pages .tab{break-inside:avoid}
+.pages .row,.pages .bars,.pages .tab,.pages .cue{break-inside:avoid}
 :is(.fill,.pages) .block:has(h2),:is(.fill,.pages) .block.cont{border-left:3px solid var(--soft);padding-left:14px}
 :is(.fill,.pages) .block:has(+ .cont){padding-bottom:.3em}
 :is(.fill,.pages) .block.cont{margin-top:0;padding-top:.6em}
@@ -160,6 +162,8 @@ select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--li
   <div class="actions">
     <label class="btn primary">Open .txt<input id="files" type="file" accept=".txt,.pro,.cho,text/plain" multiple hidden></label>
     <button id="new">New song</button>
+    <label class="btn">Load setlist<input id="setFile" type="file" accept=".txt,text/plain" hidden></label>
+    <button id="saveSet">Save setlist</button>
   </div>
   <button id="select" hidden>Arrange or delete</button>
   <div id="selectBar" hidden>
@@ -321,7 +325,7 @@ function findKey(text) {
       if (m && CHORD.test(token.replace(/\|/g, ''))) chords.push([pitchOf(m[1], m[2]), !!m[3]])
     }
   }
-  if (!chords.length) return 0
+  if (!chords.length) return null
   const DIATONIC = { 0: false, 2: true, 4: true, 5: false, 7: false, 9: true }   // degree -> is minor
   const score = key => chords.reduce((sum, [root, minor], i) => {
     const step = (root - key + 12) % 12
@@ -332,6 +336,17 @@ function findKey(text) {
 }
 
 const keyChoices = () => { try { return JSON.parse(localStorage.getItem('keys')) ?? {} } catch { return {} } }
+
+// Short key name for the song list: your chosen key, else the written or guessed one.
+function keyName(song) {
+  const chosen = keyChoices()[song.id]
+  const minor = chosen === undefined && /^\s*\{?\s*key(?:\s+of)?\s*[:=-]\s*[A-G][#b♯♭]?\s*(m(?!aj)|min)/im.test(song.text)
+  const key = chosen ?? findKey(song.text)
+  if (key === null) return ''
+  const up = song.id === currentId ? transpose : 0
+  // findKey counts from the relative major, so step back down for a written minor key
+  return NOTES[(Number(key) + up + (minor ? 9 : 0) + 24) % 12] + (minor ? 'm' : '')
+}
 
 function shift(chord) {
   if (/^N/.test(chord)) return chord
@@ -417,11 +432,13 @@ function heading(line) {
   return null
 }
 
+const CUE = /^\s*!!\s*/      // a note to the players, not part of the song
+
 function renderChart(song) {
   const sheet = el('article', 'sheet')
   const title = el('h1', '', song.name)
   sheet.append(title)
-  const detected = findKey(song.text)
+  const detected = findKey(song.text) ?? 0
   const key = Number(keyChoices()[song.id] ?? detected)
   $('songKey').options[0].textContent = `Auto (${NOTES[detected]})`
   $('songKey').value = keyChoices()[song.id] ?? ''
@@ -441,6 +458,7 @@ function renderChart(song) {
   const lines = song.text.replace(/\t/g, '    ').split('\n')
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
+    if (CUE.test(line)) { body().append(el('div', 'cue', line.replace(CUE, ''))); continue }
     const head = heading(line)
     if (head?.kind === 'title') title.textContent = head.text
     else if (head?.kind === 'section') {
@@ -453,7 +471,7 @@ function renderChart(song) {
     }
     else if (head?.kind === 'note') body().append(el('div', 'note', head.text))
     else if (head) continue
-    else if (!line.trim()) { if (block && !(block.children.length === 1 && block.firstChild.tagName === 'H2')) block = null }
+    else if (!line.trim()) { if (block && [...block.children].some(c => c.tagName !== 'H2' && c.className !== 'cue')) block = null }
     else if (isTab(line)) body().append(el('div', 'tab', line))
     else if (hasInline(line)) {
       const parts = line.split(/\[([^\]]*)\]/)
@@ -461,10 +479,13 @@ function renderChart(song) {
       for (let k = 1; k < parts.length; k += 2) pairs.push([showChord(parts[k]), parts[k + 1]])
       body().append(lyricRow(pairs))
     } else if (isChordLine(line)) {
-      const next = lines[i + 1]
+      let j = i + 1     // the lyric may sit below one or more !! lines
+      while (CUE.test(lines[j] ?? '')) j++
+      const next = lines[j]
       if (next?.trim() && !heading(next) && !isChordLine(next) && !isTab(next) && !hasInline(next)) {
+        for (const cue of lines.slice(i + 1, j)) body().append(el('div', 'cue', cue.replace(CUE, '')))
         body().append(paired(line, next))
-        i++
+        i = j
       } else body().append(chordsOnly(line))
     } else body().append(el('div', 'text', line))
   }
@@ -688,6 +709,8 @@ function renderList() {
       row.append(box)
     } else row.onclick = () => { open(song.id); drawer(false) }
     row.append(el('span', 'name', song.name))
+    const key = keyName(song)
+    if (key) row.append(el('span', 'songkey', key))
     if (song.temp) row.append(el('span', 'tag', 'room'))
     else if (sharedSong(song.id)) row.append(el('span', 'tag', 'shared'))
     if (selected) {
@@ -751,6 +774,7 @@ function renderButtons() {
   $('share').hidden = !session || session.host || !has || !!sharedSong(currentId)
   for (const id of ['copy','shareAll','leave']) $(id).hidden = !session
   $('start').hidden = !!session
+  $('saveSet').disabled = !songs.size
   const guest = !!session && !session.host
   $('followRow').hidden = !guest
   const theirs = guest && songs.get(session.hostSong)
@@ -1179,9 +1203,64 @@ function leave() {
 
 const drawer = open => document.body.classList.toggle('drawer', open)
 
+/* ---------- setlists: every song, in order, in one readable text file ---------- */
+const SETLIST = '=== CHORD SETLIST ==='
+
+function saveFile(name, text) {
+  const a = el('a')
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }))
+  a.download = name.replace(/[\\/:*?"<>|]/g, '-') + '.txt'
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+
+function saveSetlist() {
+  commitDraft()
+  const keys = keyChoices()
+  const parts = sortedSongs().map(song => [
+    `=== SONG: ${song.name} ===`,
+    ...(keys[song.id] === undefined ? [] : [`=== KEY: ${NOTES[keys[song.id]]} ===`]),
+    textOf(song),
+  ].join('\n'))
+  if (!parts.length) return
+  const now = new Date()
+  const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-')
+  saveFile(`Setlist ${date}`, [SETLIST, ...parts].join('\n') + '\n')
+}
+
+function readSetlist(text) {
+  const found = []
+  // each song's text is followed by exactly one newline that is not part of it
+  for (const line of text.replace(/\n$/, '').split('\n').slice(1)) {
+    const title = line.match(/^=== SONG: (.*) ===$/)
+    const key = line.match(/^=== KEY: (\S+) ===$/)
+    const song = found.at(-1)
+    if (title) found.push({ name: title[1], lines: [] })
+    else if (key && song && !song.lines.length) song.key = NOTES.indexOf(key[1])
+    else song?.lines.push(line)
+  }
+  return found.map(({ name, key, lines }) => ({ name, key, text: lines.join('\n') }))
+}
+
+// The setlist's songs go first, in its order. Identical songs you already have are reused.
+async function loadSetlist(list) {
+  const keys = keyChoices(), ids = []
+  for (const { name, key, text } of list) {
+    let song = sortedSongs().find(s => !ids.includes(s.id) && s.name === name && s.text === text)
+    if (!song || song.temp) await save(song = { ...song, id: song?.id ?? newId(), name, text, temp: false })
+    if (key >= 0) keys[song.id] = String(key)
+    ids.push(song.id)
+  }
+  try { localStorage.setItem('keys', JSON.stringify(keys)) } catch {}
+  if (session?.host) ids.forEach(id => share(songs.get(id)))
+  saveOrder([...ids, ...sortedSongs().map(s => s.id).filter(id => !ids.includes(id))])
+  if (ids.length) open(ids[0])
+}
+
 async function addFiles(files) {
   for (const file of files) {
-    const text = (await file.text()).replace(/\r\n?/g, '\n')
+    const text = (await file.text()).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+    if (text.startsWith(SETLIST + '\n')) { await loadSetlist(readSetlist(text)); continue }
     const name = file.name.replace(/\.(txt|pro|cho)$/i, '')
     const song = { id: newId(), name, text }
     await save(song)
@@ -1236,7 +1315,7 @@ $('songKey').onchange = () => {
   if ($('songKey').value === '') delete keys[currentId]
   else keys[currentId] = $('songKey').value
   try { localStorage.setItem('keys', JSON.stringify(keys)) } catch {}
-  renderView()
+  refresh()
 }
 const setFont = () => { $('view').dataset.font = $('font').value }
 try { $('font').value = localStorage.getItem('font') || 'system' } catch {}
@@ -1325,14 +1404,9 @@ $('rename').onclick = () => {
   if (shared) session.doc.transact(() => shared.set('name', name), 'local')
   refresh()
 }
-$('download').onclick = () => {
-  const { name } = current(), text = textOf(current())
-  const a = el('a')
-  a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }))
-  a.download = name.replace(/[\\/:*?"<>|]/g, '-') + '.txt'
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
-}
+$('download').onclick = () => saveFile(current().name, textOf(current()))
+$('saveSet').onclick = saveSetlist
+$('setFile').onchange = e => { addFiles([...e.target.files]); e.target.value = '' }
 $('select').onclick = () => { selected = new Set(); renderList() }
 $('selectCancel').onclick = () => { selected = null; renderList() }
 $('selectAll').onchange = () => {
